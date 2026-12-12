@@ -146,3 +146,16 @@ Ending a render pass and copying from staging buffers after every `EndTransformF
 
 - **`DM_VK_PUSH_DELTA=1` (auto on PowerVR):** Only push changed descriptor bindings (~59% fewer descriptor writes per frame).
 - **`DM_VK_CS_WARM=1` (auto on PowerVR):** Pre-compile compute shaders at startup (`~80` compute PSOs in `0.1 s`), eliminating runtime compute compilation hitches.
+
+---
+
+## 11. TBDR Hazard: Same Texture Attached at Two Color Attachment Slots (BOTW Black 3D Scene)
+
+### Symptom & Root Cause
+In *The Legend of Zelda: Breath of the Wild*, the G-buffer render pass attaches the exact same albedo texture at both `c1` and `c2` (e.g. `c1 = c2 = serial 36703`, `VkFormat 43` sRGB) and another G-buffer target at both `c3` and `c4` (`c3 = c4 = serial 36705`, `VkFormat 37`), with color write mask `0` on the duplicate slots `c2` and `c4`.
+- On immediate-mode GPUs, masked-off slots do not write back to DRAM.
+- **On PowerVR TBDR** (just like Apple TBDR), each color attachment allocates its own on-chip tile buffer, loads the initial (clear/black) DRAM contents, and stores the full tile back to DRAM at pass end. The unwritten duplicate slots (`c2` and `c4`) overwrite `c1` and `c3`'s writes with stale black `(0, 0, 0, 0)` values — turning all 3D terrain, grass, trees, and Link pitch black while sky, fog, shadows, and UI remain normal.
+
+### Proven Workaround
+- Deduplicate repeated color attachment slots (`rt_dup_slot` by `(serial, base_level, min_layer)` and resolved `(vka_img, lv, l0)`): leave duplicate slots unattached (`VK_FORMAT_UNDEFINED` / `VK_ATTACHMENT_UNUSED` in classic render passes, `VK_NULL_HANDLE` in dynamic rendering) and redirect any clears targeting a duplicate slot to the first attached slot. This both fixes the black 3D scene and saves 2 full-resolution MRT tile buffers + DRAM load/stores on every G-buffer pass.
+
