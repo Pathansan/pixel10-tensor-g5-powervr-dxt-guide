@@ -1,0 +1,148 @@
+# 02 — PowerVR D-Series Vulkan Driver Bugs, Traps & Workarounds
+
+All issues below were reproduced on **PowerVR D-Series DXT-48-1536 MC1**, driver **`26.1@6967606`** (`driverID = 7`, Vulkan `1.4.344`).
+
+---
+
+## 1. CRITICAL: Occlusion Queries Stall `vkQueueSubmit` via `KickEmptyTileRenderWithOcclusionQuery`
+
+### How PowerVR Reacts
+When a command buffer contains Vulkan occlusion queries (`vkCmdBeginQuery` / `vkCmdEndQuery` with `VK_QUERY_TYPE_OCCLUSION`), PowerVR's Zeus Vulkan driver (`vulkan.powervr.so`) invokes **`KickEmptyTileRenderWithOcclusionQuery`** inside `vkQueueSubmit`:
+
+```text
+simpleperf --trace-offcpu on vk-submit (with 90 occlusion queries/frame):
+99.62% QueueSubmit (vulkan.powervr.so)
+  |-- 67.26% KickEmptyTileRenderWithOcclusionQuery
+  |     |-- 99.85% ZeusKickTA
+  |           |-- 99.96% RGXKickTA
+  |                 |-- 96.53% BridgeEventObjectWait   <-- SYNCHRONOUS KERNEL IOCTL BLOCK!
+  |-- 18.46% RGXKickTA
+        |-- 90.40% BridgeEventObjectWait               <-- TA RING BACKPRESSURE!
+```
+
+### Why It Destroys Performance
+- PowerVR tracks occlusion visibility counters in the 3D/ISP pass. When queries span passes with empty tiles or run across many passes per frame (e.g., cumulative NVN `SAMPLES_PASSED` counters opening queries on every pass after `ResetCounter`), Zeus synchronously kicks empty tile renders and blocks in `BridgeEventObjectWait`.
+- **Observed impact in Pokémon Legends: Arceus:**
+  - `vkQueueSubmit` driver wall time exploded to **26.8–31.0 ms/frame** (completely stalling the submit pipeline).
+  - Because submissions stalled on the CPU/kernel wait, the GPU sat idle between kicks and `precise_ondemand` dropped the GPU to **396 MHz for 51% of the time**.
+  - **Deceptive symptom:** Lowering resolution from 1080p to 720p or `0.75×` did **not** raise FPS (stuck at ~19.5 fps in both 720p and 1080p!), making it look CPU-bound or governor-bound until `simpleperf --trace-offcpu` exposed `KickEmptyTileRenderWithOcclusionQuery`.
+
+### Proven Workaround
+- **Default Vulkan occlusion queries OFF on `driverID == 7` (`VK_DRIVER_ID_IMAGINATION_PROPRIETARY`)** (returning a constant `1` / visible for samples-passed queries), while keeping an opt-in override (`DM_VK_OCCLUSION=1`) for edge cases.
+- **Measured Result (same scene, zero graphical artifacts):**
+  - `vkQueueSubmit` driver time: **`26.8 ms → 4.3–5.0 ms`** (**−82% / −22 ms/frame**)
+  - `vk-submit` thread state: **`99.62%` blocked in `QueueSubmit` → `91.68%` idle, `0%` `KickEmptyTileRenderWithOcclusionQuery`, `0%` `BridgeEventObjectWait`**
+  - GPU `396 MHz` residency: **`51% → 1.3–3.3%`**
+  - Handheld 720p FPS: **`19.5 fps → 30.1 fps`** (locked at 30 fps cap with GPU at only `784 MHz`!)
+  - Docked 1080p FPS: **`19.5 fps → 29.7–30.2 fps`**
+
+---
+
+## 2. Synchronous `vkQueueSubmit` Cost & Optimal Chunking (`DM_VK_SUBMIT_TH=1`, `DM_VK_CHUNK=50`, `DM_VK_CHUNK_PASS=0`)
+
+### How PowerVR Reacts
+Even without occlusion queries, `IMG_vkQueueSubmit` performs non-trivial driver work (`RGXKickTA`, `RGXTQSubmitTDM`, `RGXKickCDMInternal`, sync-fd `dup`/`close`) totaling `4.3–5.9 ms/frame`.
+- Calling `vkQueueSubmit` inline on the command-recording thread blocks recording and serializes CPU + GPU work.
+- Submitting the entire frame in **1 monolithic `vkQueueSubmit`** (`DM_VK_CHUNK=0`) lets the GPU sit idle while the CPU records all 900 draws (`~10 ms`), causing `precise_ondemand` to downclock and serializing `CPU recording + driver submit + GPU busy` (`40.2 ms` span → **23.8 fps**).
+- Splitting a chunk **mid-render-pass** (`DM_VK_CHUNK_PASS > 0`) on a TBDR GPU forces PowerVR to store all on-chip tile attachments to DRAM and reload them in the next chunk.
+
+### Proven Workaround
+1. **Dedicated async `vk-submit` thread** (`DM_VK_SUBMIT_TH=1` auto on PowerVR) so recording and submission overlap completely (`commit` wait drops `31 ms → <2 ms`).
+2. **Small pass-boundary chunking (`DM_VK_CHUNK=50`, `DM_VK_CHUNK_PASS=0`):** Submit completed render passes every ~50 draws (~8 submits/frame), NEVER splitting mid-pass.
+   - Measured Docked/Handheld comparison (with occlusion queries off):
+     - `DM_VK_CHUNK=0` (1 submit/frame): `23.8 fps`, span `40.2/45.9 ms`
+     - `DM_VK_CHUNK=150` (3 submits/frame): `27.8 fps`, span `35.3/44.3 ms`
+     - `DM_VK_CHUNK=50` (8 submits/frame): **`30.0–30.1 fps`**, span `30.1/35.1 ms`
+
+---
+
+## 3. Classic `VkRenderPass` + Imageless Framebuffers vs Dynamic Rendering (`DM_VK_CLASSIC_RP=1`)
+
+### How PowerVR Reacts
+PowerVR's `VK_KHR_dynamic_rendering` (`vkCmdBeginRendering`) carries higher driver overhead per render pass than classic `VkRenderPass` + `VK_KHR_imageless_framebuffer` when frames contain 60–140 passes.
+
+### Proven Workaround
+- Default **`DM_VK_CLASSIC_RP=1`** on PowerVR (`driverID == 7`) when `imagelessFramebuffer` is supported.
+- Cache `VkRenderPass` objects by `(color formats, depth/stencil format, sample count, clear/load_dc/store_dc masks)` and imageless `VkFramebuffer` objects by attachment shape.
+- **Note for 0-attachment passes:** When `attachmentCount == 0`, pass `.pNext = NULL` and `.flags = 0` (do **not** set `VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT` with 0 attachments) and `.pAttachments = NULL` / `.pColorAttachments = NULL`.
+
+---
+
+## 4. TBDR Tile Memory Optimization (`LOAD_OP_DONT_CARE`, `STORE_OP_DONT_CARE`, Attachment-less TF Passes)
+
+### How PowerVR Reacts
+As a TBDR GPU, every `VK_ATTACHMENT_LOAD_OP_LOAD` reads the entire render target from system DRAM into on-chip tile memory, and every `VK_ATTACHMENT_STORE_OP_STORE` flushes the entire tile back to DRAM. On 66+ passes per frame at 1080p, unnecessary loads/stores burn massive memory bandwidth and tile-kick latency.
+
+### Proven Workarounds
+1. **Fullscreen `LOAD_OP_DONT_CARE` (`DM_VK_TBDR_LOAD_DC=1`):** Downgrade `LOAD_OP_LOAD` → `LOAD_OP_DONT_CARE` when a pass's first draw is an unblended, full-viewport/full-scissor, full-channel-mask, non-discarding fullscreen triangle/quad.
+   - **Gotcha with translated shaders:** Emulators that append a `SpecId`-guarded alpha-test epilogue (`OpDecorate %id SpecId 1` → `OpKill`) look like they contain `OpKill`! Inspect the SPIR-V so shaders whose **only** `OpKill` is the `SpecId`-guarded alpha-test epilogue still qualify when alpha-test is disabled (`NVN_ALPHA_FUNC_ALWAYS` / `0`). (Unlocked 11+ additional fullscreen `LOAD_OP_DONT_CARE` passes/frame in Arceus!)
+2. **Lookahead `STORE_OP_DONT_CARE` (`DM_VK_TBDR_STORE_DC=1`):** Scan ahead in the command stream for attachments that are overwritten/cleared before being sampled, and downgrade their `storeOp` to `VK_ATTACHMENT_STORE_OP_DONT_CARE`.
+3. **Attachment-less `1×1` render passes for `rasterizerDiscardEnable`:** When a pass opens with `rasterizerDiscardEnable = VK_TRUE` and no pending clears (`!PC.n`) — e.g. Transform Feedback vertex skinning — bind **0 color attachments and 0 depth attachments** (`renderArea = 1×1`), rather than binding dummy 6-MRT `RGBA16F` color attachments with `DONT_CARE`. PowerVR skips tile-buffer allocation and 3D render kicks completely.
+4. **Caution with `DM_VK_TBDR_BARRIER` (deferred pre-fragment barriers):** Tightening pass-end barriers from `ALL_COMMANDS_BIT` to fragment/transfer stages can allow TA↔3D overlap, **but** if a deferred flush triggers mid-pass when a later draw in the same pass samples a texture from the vertex stage, it forces an extra `vka_rp_end()` mid-pass split (+2 full TBDR store/reload splits/frame). Only flush pre-fragment barriers outside open passes, or keep `ALL_COMMANDS_BIT` if mid-pass splits occur.
+
+---
+
+## 5. SPIR-V Compiler Bug: `OpBitcast int32 → float32 → int32` NaN Canonicalization
+
+### Symptom & Root Cause
+Shader translators (e.g., Maxwell → SPIR-V) frequently move 32-bit integer bitmasks (`-1` = `0xFFFFFFFF`, `0` = `0x00000000`) through float virtual registers:
+
+```spirv
+%mask = OpSelect %int %cond %int_n1 %int_0   ; 0xFFFFFFFF or 0x00000000
+%freg = OpBitcast %float %mask
+...
+%iret = OpBitcast %int %freg                 ; PowerVR canonicalizes 0xFFFFFFFF -> 0x7FC00000!
+%fval = OpConvertSToF %float %iret           ; Produces +2.14e9 instead of -1.0!
+```
+
+On PowerVR `26.1@6967606`, `0xFFFFFFFF` is an IEEE-754 signaling/quiet NaN bit pattern that gets canonicalized inside the float register (`0x7FC00000`), destroying normal flips and boolean masks.
+
+### Proven Workaround
+- Run a SPIR-V rewrite pass (`DM_VK_PVR_BC_FIX=1` auto on PowerVR) that detects `OpBitcast %int32 (OpBitcast %float32 %src_int32)` and bypasses the round-trip directly to `%src_int32`.
+
+---
+
+## 6. Rasterizer / SPIR-V Bug: `gl_FrontFacing` Under Negative Viewport Height
+
+### Symptom & Root Cause
+When rendering with Vulkan Y-flip (`viewport.height < 0`, e.g., `1920 × -1080`) combined with `VK_FRONT_FACE_CLOCKWISE`, `gl_FrontFacing` in fragment shaders evaluated incorrectly on PowerVR `26.1@6967606`, flipping G-buffer normals (`N.z < 0`), saturating Fresnel rim-fog `(1 - max(dot(N, V), 0))^p` to 1.0, and rendering huts/trees/rocks bright cyan/teal.
+
+### Proven Workaround
+- Patch fragment shader loads of `gl_FrontFacing` on PowerVR (`DM_VK_PVR_FF_FIX=2` auto on PowerVR, forcing front-facing `raw || !raw` for single-sided/corrected geometry, with modes `0/1/2/3` available for testing).
+
+---
+
+## 7. SPIR-V Blanket `RelaxedPrecision` (FP16) Corruption
+
+### Symptom & Root Cause
+Decorating all fragment `float32`/vector ops with `RelaxedPrecision` (`DM_VK_PVR_FP16=1` or `2`) on PowerVR DXT caused visible horizontal and diagonal line artifacts across textured surfaces because UV coordinates, matrix transforms, and bitcast-derived values lost precision.
+
+### Proven Workaround
+- **Keep blanket FP16 disabled (`0`) by default on PowerVR.** Any future FP16 optimization must perform strict data-flow taint analysis to exclude UVs, derivatives, positions, depths, and bitcasts.
+
+---
+
+## 8. Missing Hardware `BC6H` / `BC7` Texture Compression
+
+### Symptom & Root Cause
+PowerVR DXT reports `textureCompressionBC = 0` (`textureCompressionASTC_LDR = 1`, `textureCompressionETC2 = 1`). Decoding BC6H/BC7 synchronously on a single CPU thread causes **30-second streaming freezes** when entering complex areas.
+
+### Proven Workaround
+- **CPU multi-threaded `BC7 → ASTC 4×4` transcoding** (4× less RAM/VRAM bandwidth than `RGBA8`, using a persistent worker pool) and/or **GPU compute shader BC1–BC7 decode** (reduced village load freeze from **`30.1 s → <0.5 s`**).
+
+---
+
+## 9. Transform Feedback (`VK_EXT_transform_feedback`) Batching & Direct Capture
+
+### Symptom & Root Cause
+Ending a render pass and copying from staging buffers after every `EndTransformFeedback` split character skinning into **19–44 separate `64×64` 6-MRT render passes (`25.2 ms` + `6.6 ms` copies)**.
+
+### Proven Workaround
+- Batch control-buffer updates until the pass ends (`DM_VK_TF_BATCH=1`), and add `VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT` to guest memory pools to bind guest buffers directly (`DM_VK_TF_DIRECT=1`) with zero staging copies.
+
+---
+
+## 10. Push Descriptor Partial Updates & Compute Warm-Up
+
+- **`DM_VK_PUSH_DELTA=1` (auto on PowerVR):** Only push changed descriptor bindings (~59% fewer descriptor writes per frame).
+- **`DM_VK_CS_WARM=1` (auto on PowerVR):** Pre-compile compute shaders at startup (`~80` compute PSOs in `0.1 s`), eliminating runtime compute compilation hitches.
