@@ -178,3 +178,17 @@ In *The Legend of Zelda: Breath of the Wild*, Link's cel-shaded clothes, trouser
 - Rewrite **`GLSL.std.450 Trunc` (`3`)** in place to **`GLSL.std.450 RoundEven` (`2`)** (`DM_VK_PVR_UNORM_TRUNC=1`, auto-enabled on PowerVR) whenever its operand is an `OpFMul` of `255.0f` (`0x437f0000`) or `65535.0f` (`0x477fff00`) with a value tainted by an image sample/fetch/gather/read (`OpImageSample*`, `OpImageFetch`, `OpImageGather`, `OpImageRead`, propagated through `OpVectorShuffle`, `OpCompositeExtract/Insert/Construct`, `OpCopyObject`, `OpSelect`, `OpPhi`, GLSL `Min/Max/Clamp`, and local `OpStore`/`OpLoad`).
 - Zero SPIR-V size change (single-word in-place opcode patch), zero GPU ALU overhead, and **0/256** (0/65536) error across both FP32 and FP16/10-bit TPU unpacks. Verified on Pixel 10 Pro XL: restores crisp cel-shaded cloth/hair/trouser shadows outdoors and in Inventory.
 
+---
+
+## 13. PowerVR FBCDC Tile Compression Hazard Under `VK_IMAGE_LAYOUT_GENERAL` (Single-Frame `16×16` / `32×32` Tile Pops)
+
+### Symptom & Root Cause
+Even while standing completely idle in *Breath of the Wild*, razor-sharp grid-aligned `16×16`, `32×16`, `16×32`, and `32×32` tiles (in `1280×720`) popped in for a single frame as solid black, shadowed, neon green, or magenta (`64` corrupted tile hits per 5 seconds at default settings).
+
+- When optimal color `VkImage`s are created without bare `VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT` (or with a narrow `VkImageFormatListCreateInfo` — `DM_VK_UBWC=1`, designed to preserve Adreno UBWC), PowerVR Zeus (`26.1@6967606`) enables **FBCDC (Frame Buffer Compression)** on those render targets (`16×16` / `32×32` compression tiles).
+- Because `vk_android` keeps all images in **`VK_IMAGE_LAYOUT_GENERAL`** across render passes, transfers, and shader reads without explicit layout transitions, PowerVR's FBCDC compression metadata/tile headers intermittently desynchronize across passes/submits, causing individual tiles to decode as black or stale/corrupted data for 1 frame.
+
+### Proven Workaround
+- Default **`DM_VK_UBWC=0`** on `VK_DRIVER_ID_IMAGINATION_PROPRIETARY` (`driverID == 7`), creating color images with bare `VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT` and no `VkImageFormatListCreateInfo` (`vka_tex.c`, `vka_tbuf.c`), which disables FBCDC cleanly.
+- Verified on Pixel 10 Pro XL with all PowerVR performance defaults (`CLASSIC_RP=1`, `SUBMIT_TH=1`, `CHUNK=50`, `TBDR_STORE_DC=1`, `OCCLUSION=0`) active: solid tile pops dropped from **`64 → 0`** over 166 frames at full `22 fps` (no GPU regression).
+
