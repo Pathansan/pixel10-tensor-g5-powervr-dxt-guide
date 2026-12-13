@@ -14,9 +14,10 @@ Read this file first before profiling, debugging, or optimizing Vulkan/graphics 
    - Tensor G5 caps `GraphicsPipeline` ADPF sessions at **5 TIDs** (`APerformanceHint_getMaxGraphicsPipelineThreadsCount() == 5`). Always place host Vulkan threads (`present`, `replay`, `encoder`, `submit`) in slots 0–3 ahead of secondary worker threads.
    - `reportActualWorkDuration2` with `actualCpu < target` will decay `uclamp.min` to `0` or cap it at `480` even while `actualTotal > target`! Sum CPU across all pipeline threads, enforce `actualTotal >= max(actualCpu, actualGpu)`, and elevate `actualCpu` / call `APerformanceHint_notifyWorkloadIncrease` when near/over deadline.
    - On Android 17 (`CP4A`), `ASessionCreationConfig_setNativeSurfaces` can return non-zero pointer-like garbage (`0x7641xxxx`); fall back to `APerformanceHint_setNativeSurfaces(session, ...)`.
-4. **Always account for PowerVR's 3 known SPIR-V / compiler hazards (`driverID == 7`, `26.1@6967606`):**
+4. **Always account for PowerVR's 4 known SPIR-V / TPU hazards (`driverID == 7`, `26.1@6967606`):**
    - `OpBitcast int32 → float32 → int32` canonicalizes NaN-shaped bitmasks (`0xFFFFFFFF → 0x7FC00000`). Bypass the float round-trip.
    - `gl_FrontFacing` is unreliable under negative viewport height + `VK_FRONT_FACE_CLOCKWISE`.
+   - **TPU reduced-precision (~FP16) UNORM/SRGB unpack underflows `Trunc(texel * 255.0f)`:** 131/256 byte values (including every power of two: `1, 2, 4, 8, 16, 32, 64, 128`) multiply by `255.0f` slightly below the integer (e.g., `64/255 → 0.2509765625 * 255.0 = 63.99902344 → Trunc = 63 = 0b00111111` instead of `64 = 0b01000000`, flipping all 6 low flag bits on — causing BOTW cel-shaded clothes/hair to glow 100% full-sun). Rewrite `GLSL.std.450 Trunc(3)` in place to `RoundEven(2)` on `texel * 255.0f` / `* 65535.0f` (0/256 error, zero overhead).
    - Never apply blanket `RelaxedPrecision` (FP16) to fragment shaders (corrupts UV/coordinate math with diagonal/horizontal line artifacts).
 5. **Respect TBDR & Memory Capabilities:**
    - Prefer **classic `VkRenderPass` + imageless framebuffers** over dynamic rendering (`vkCmdBeginRendering`).

@@ -160,3 +160,21 @@ In *The Legend of Zelda: Breath of the Wild*, the G-buffer render pass attaches 
 ### Proven Workaround
 - Deduplicate repeated color attachment slots (`rt_dup_slot` by `(serial, base_level, min_layer)` and resolved `(vka_img, lv, l0)`): leave duplicate slots unattached (`VK_FORMAT_UNDEFINED` / `VK_ATTACHMENT_UNUSED` in classic render passes, `VK_NULL_HANDLE` in dynamic rendering) and redirect any clears targeting a duplicate slot to the first attached slot. This both fixes the black 3D scene and saves 2 full-resolution MRT tile buffers + DRAM load/stores on every G-buffer pass.
 
+---
+
+## 12. TPU Precision Hazard: Reduced-Precision (~FP16) UNORM/SRGB Unpack vs `Trunc(texel * 255.0)` (BOTW Glowing Clothes/Hair)
+
+### Symptom & Root Cause
+In *The Legend of Zelda: Breath of the Wild*, Link's cel-shaded clothes, trousers, hair, and axe handle rendered as flat blazing sunlit cream/yellow (`HDR = (2.000, 1.812, 0.781)` even on his shadowed back and inside cloud shadows), with zero fold shading in both outdoor gameplay and the Inventory preview.
+
+- BOTW packs 8-bit integer material flags into the alpha channel of G-buffer `c1` (`VK_FORMAT_R8G8B8A8_SRGB`), writing **`64/255` (`0b01000000`)** for Link's cloth/hair/trousers.
+- Its deferred cel-lighting shaders (`eb8c0d744a1b24eb`, `01e73d88c9a0fc7a`, etc.) unpack that byte with **`int(trunc(c1.a * 255.0))`** (`OpFMul %a %float_255` → `OpExtInst GLSL.std.450 Trunc` → `OpConvertFToS`) without adding `0.5`.
+- On NVIDIA Tegra X1 (full FP32 UNORM unpack), `float32(n / 255.0) * 255.0f` never rounds below `n` (**0/256** underflows).
+- **On PowerVR DXT-48-1536 (`26.1@6967606`)**, the TPU unpacks 8-bit UNORM/SRGB texels at reduced (~FP16) precision, where **131/256** byte values (including every power of two: `1, 2, 4, 8, 16, 32, 64, 128`) multiply by `255.0f` slightly below `n`:
+  - `64 / 255 → f16(0.2509765625) * 255.0 = 63.99902344 → Trunc = 63 = 0b00111111` (instead of `64 = 0b01000000`)!
+  - Flipping all 6 low bits from `0` to `1` turns on both the self-illuminated override flag (`& 2`) and max override strength (`& 28` = `7/7`), forcing `sun_factor = 1.0` on 100% of pixels regardless of surface normals or cast shadows.
+
+### Proven Workaround
+- Rewrite **`GLSL.std.450 Trunc` (`3`)** in place to **`GLSL.std.450 RoundEven` (`2`)** (`DM_VK_PVR_UNORM_TRUNC=1`, auto-enabled on PowerVR) whenever its operand is an `OpFMul` of `255.0f` (`0x437f0000`) or `65535.0f` (`0x477fff00`) with a value tainted by an image sample/fetch/gather/read (`OpImageSample*`, `OpImageFetch`, `OpImageGather`, `OpImageRead`, propagated through `OpVectorShuffle`, `OpCompositeExtract/Insert/Construct`, `OpCopyObject`, `OpSelect`, `OpPhi`, GLSL `Min/Max/Clamp`, and local `OpStore`/`OpLoad`).
+- Zero SPIR-V size change (single-word in-place opcode patch), zero GPU ALU overhead, and **0/256** (0/65536) error across both FP32 and FP16/10-bit TPU unpacks. Verified on Pixel 10 Pro XL: restores crisp cel-shaded cloth/hair/trouser shadows outdoors and in Inventory.
+
