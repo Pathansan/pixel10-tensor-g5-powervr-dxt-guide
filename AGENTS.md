@@ -20,7 +20,8 @@ Read this file first before profiling, debugging, or optimizing Vulkan/graphics 
    - Never apply blanket `RelaxedPrecision` (FP16) to fragment shaders (corrupts UV/coordinate math with diagonal/horizontal line artifacts).
 5. **Respect TBDR & Memory Capabilities:**
    - Prefer **classic `VkRenderPass` + imageless framebuffers** over dynamic rendering (`vkCmdBeginRendering`).
-   - Use **`LOAD_OP_DONT_CARE`** on fullscreen overwrites (note: check for `SpecId`-guarded disabled alpha-test epilogues!) and **`STORE_OP_DONT_CARE`** on dead intermediates.
+   - Use **`STORE_OP_DONT_CARE`** on dead intermediates, and ONLY use **`LOAD_OP_DONT_CARE`** when the vertex shader + vertex buffer are mathematically **proven** to cover full NDC `[-1, 1]`! Never use a heuristic like `vertex_count in 3..6` + full-target viewport/scissor — games that stream 4-vertex sub-tile quads into persistent texture atlases (e.g. BOTW's `1024×1024×8` terrain heightmap & `512×512×8` albedo atlases) get `LOAD_OP_DONT_CARE` on every tile update, wiping the entire layer to tile-memory garbage (giant vertical terrain walls, messy textures, popping).
+   - **Deduplicate identical color attachment slots** (`c1 == c2`, `c3 == c4` in BOTW's G-buffer) before opening a render pass: on PowerVR TBDR, an unwritten duplicate slot with color write mask `0` still loads/stores its own tile buffer and overwrites the first slot's writes with stale black!
    - Use **0-attachment `1×1` render passes** for `rasterizerDiscardEnable` Transform Feedback passes.
    - `textureCompressionBC = 0` (no hardware BC6H/BC7); transcode `BC7 → ASTC 4×4` or decode on GPU compute.
    - `placed maps` (`VK_EXT_map_memory_placed`) are **not** supported; `memory.fdAlias = 1` works; `subgroups = 128` (64-lane shader libraries work cleanly).
