@@ -209,4 +209,19 @@ Even while standing completely idle in *Breath of the Wild*, razor-sharp grid-al
 3. **PowerVR SPIR-V Float Helper Stripping (`DM_VK_PVR_LEAN=1`) & Async PSO Stealing (`DM_VK_PSO_STEAL=1`):**
    - PowerVR DXT reports `shaderDenormFlushToZeroFloat32=0` and `shaderDenormPreserveFloat32=0`; Switch-exact Metal-oriented float selects/compares (`FPRoundDirected`, `FPFlushSigned`, `FlushDenormal`, `FPMinMax`) inflate ALU length and register pressure. Stripping them offline (`vk_android_pvr.py`) and at runtime (`vka_spv_pvr_lean`, auto-on for PowerVR) keeps pre-translated libraries lean without rebuilding, while `DM_VK_PSO_STEAL=1` avoids sleeping on `busy_wait` when a background pipeline job is still queued.
 
+---
+
+## 15. Lossless Shader Fetch Coalescing (`DM_VK_PVR_VEC4`), TBDR Pass-End Barriers, and Chunking (`DM_VK_CHUNK`)
+
+### Empirical Findings on Pixel 10 Pro XL (BOTW Open World, ~3,900–4,100 Draws/Frame)
+1. **Why `DM_VK_TBDR_BARRIER=1` Regresses on PowerVR (`20.6–21.3 → 17.2–20.5 fps`):**
+   - Deferring pre-fragment synchronization from `vka_rp_end` until a draw whose `VS`/`TCS`/`TES`/`GS`/`MS` has `reads_tex_or_mem` (or indirect args) causes mid-pass splits whenever such a draw arrives after an open pass has already started (`+14` render passes/frame observed via `DM_VK_TBDR_LOG=1`, `end(br)` up to `608 / 60 frames`).
+   - On PowerVR TBDR (`DM_VK_CLASSIC_RP=1`), each split forces extra tile store + reload (`GPU busy p50/p90: 36.9–39.2 / 67.6–73.0 ms → 37.7–50.8 / 66.1–93.4 ms`). Keep **`DM_VK_TBDR_BARRIER=0`**.
+2. **`DM_VK_CHUNK` Adaptive `50 → 200` vs Larger Batches (`400`):**
+   - With recording down to `~17–18 ms/frame`, testing `DM_VK_CHUNK=400` (`~12` parts/frame) regressed BOTW to **`18.1–20.0 fps`** (`GPU busy p50 39.5–42.2 ms`, `recording start to GPU end p50 46.4–50.2 ms`) vs **`20.6–21.3 fps`** (`GPU busy p50 36.9–39.2 ms`, `44.5–45.2 ms`) at adaptive `50 → 200`. Early first-part submission keeps PowerVR fed and avoids idle governor drop-downs.
+3. **Constant-Row + Dynamic UBO `vec4` Coalescing (`DM_VK_PVR_VEC4=1`):**
+   - Translated Switch shaders read `{vec4 [N]}` uniform blocks as individual 4-byte scalar `OpLoad`s, emitting up to 4× more `dma.ld` instructions on PowerVR DXT-48-1536.
+   - Extending `pvr_ubo_vec4` beyond dynamic `(idx >> 2, idx & 3)` indexing to **constant-row** `(c0[row].x..w)` loads within a basic block multiplied matches by **>5×** on BOTW (`botw_dmsh_vk.lib` 10% sample: `36,129` constant-row groups saving `75,919` scalar loads vs `13,868` dynamic).
+   - At runtime (`vka_spv_pvr_ubo_vec4` before `vka_spv_ub_bounds`, auto `1` on `driver_id=7`), BOTW Great Plateau coalesced **`108,962` scalar UBO loads across 1,024+ shaders** with zero visual regression. Combined with lock-free storage-pending memoization (`g_st_memo`) and per-submission cached `VKA_ENV` flags, `images+pass+key` dropped **`1.43–1.51 → 1.25–1.37 µs/draw`** (`20.8–21.5 fps`), confirming BOTW open world remains bottlenecked on PowerVR GPU shading/rasterization (`37.9–39.1 ms` p50) rather than replay CPU.
+
 
