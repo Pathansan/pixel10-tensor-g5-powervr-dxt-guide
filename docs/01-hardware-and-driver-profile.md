@@ -58,7 +58,14 @@ All 4 cpufreq policies use Google's `sched_pixel` governor (driven by EAS + `ucl
   - `sparseBinding = 1`, `sparseResidencyImage2D = 1`
   - `subgroups = 128` (`0x6ff`, quad operations supported in all shader stages)
   - `textureCompressionASTC_LDR = 1`, `textureCompressionETC2 = 1`
-  - `memory.fdAlias = 1` (zero-copy guest memory fd aliasing works; guest memory type 1, flags `0x7` — `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT`, **not** `HOST_CACHED`, max allocation 8192 MiB)
+  - `memory.fdAlias = 1` (zero-copy `OPAQUE_FD` guest memory aliasing works and is coherent both ways between CPU alias and GPU; guest memory uses type `1`, flags `0x7` — `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT`, **not** `HOST_CACHED`, max allocation 8192 MiB)
+  - **Vulkan Memory Types (5 types verified on-device):**
+    - `type 0` (`0x1`): `DEVICE_LOCAL`
+    - `type 1` (`0x7`): `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` — **uncached** CPU mapping (~`1.29 GB/s` CPU read bandwidth measured on `64 KiB` guest UBO shadow reads)
+    - `type 2` (`0xb`): `DEVICE_LOCAL | HOST_VISIBLE | HOST_CACHED` — **host-cached, non-coherent** (usable for CPU write-heavy scratch buffers when flushed with `vkFlushMappedMemoryRanges` before `vkQueueSubmit`)
+    - `type 3` (`0x11`): `DEVICE_LOCAL | LAZILY_ALLOCATED`
+    - `type 4` (`0x21`): `DEVICE_LOCAL | PROTECTED`
+  - > **Critical optimization note (`0x7` vs `0xb`):** Because `HOST_CACHED` (`0xb`) lacks `HOST_COHERENT` and `HOST_COHERENT` (`0x7`) is uncached on PowerVR, CPU reads from `fd_alias` guest RAM (`0x7`) stall at `~1.29 GB/s` (~`50 µs` per `64 KiB`, totaling `~11.1 ms/frame` for 220 `64 KiB` BOTW shadows) even when writing into a `0xb` cached scratch buffer. Avoiding unnecessary CPU reads from `0x7` (e.g., bounding copies by actual shader usage or caching CPU copies) matters much more than destination memory type alone.
   - `minUniformBufferOffsetAlignment = 4` (`maxUniformBufferRange = 134,217,728`), `minStorageBufferOffsetAlignment = 4`
   - Depth/stencil blits supported for `D16`, `X8D24`, `D32F`, `S8`, `D24S8`, `D32FS8`
   - `display_timing = 1`
