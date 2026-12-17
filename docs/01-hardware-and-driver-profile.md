@@ -58,11 +58,13 @@ All 4 cpufreq policies use Google's `sched_pixel` governor (driven by EAS + `ucl
   - `sparseBinding = 1`, `sparseResidencyImage2D = 1`
   - `subgroups = 128` (`0x6ff`, quad operations supported in all shader stages)
   - `textureCompressionASTC_LDR = 1`, `textureCompressionETC2 = 1`
-  - `memory.fdAlias = 1` (zero-copy guest memory fd aliasing works; guest memory type 1, flags `0x7`, max allocation 8192 MiB)
+  - `memory.fdAlias = 1` (zero-copy guest memory fd aliasing works; guest memory type 1, flags `0x7` — `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT`, **not** `HOST_CACHED`, max allocation 8192 MiB)
+  - `minUniformBufferOffsetAlignment = 4` (`maxUniformBufferRange = 134,217,728`), `minStorageBufferOffsetAlignment = 4`
   - Depth/stencil blits supported for `D16`, `X8D24`, `D32F`, `S8`, `D24S8`, `D32FS8`
   - `display_timing = 1`
 - **Unsupported / Missing Features:**
-  - `textureCompressionBC = 0` — Hardware reports `BC1–BC5` via `vkGetPhysicalDeviceFormatProperties` on some paths, but **`BC6H` and `BC7` are absent** (must decode on GPU compute or transcode `BC7 → ASTC 4×4`).
+  - `textureCompressionBC = 0` — Hardware reports `BC1–BC5` via `vkGetPhysicalDeviceFormatProperties` (e.g., `VK_FORMAT_BC1_RGBA_UNORM_BLOCK = 133` runs natively on PowerVR in BOTW), but **`BC6H` and `BC7` are absent** (must decode on GPU compute or transcode `BC7 → ASTC 4×4`).
+  - **Empirical BOTW note (`BC1–BC5` native paths):** Switching between GPU fallback mode (`DM_VK_BC_TRANSCODE=1`) and Hybrid ASTC mode (`DM_VK_BC_TRANSCODE=2`) leaves supported BCn images (`vk 133`) in native BC format and yields nearly identical GPU busy time (`p50 38.8–41.1 / p90 72.5–74.3 ms` vs `38.3–44.7 / 75.2–79.3 ms`), confirming BOTW's `~40 ms` GPU cost is dominated by pass count (`~143–144` render passes, `~285–293` barriers) and fragment work rather than BC texture decompression.
   - `VK_EXT_map_memory_placed` (`placed maps`) — **Not advertised and does not work** (`vkMapMemory2` ignores requested address, e.g., asked `0x7e2dff0000`, got `0x7e2df21000`).
   - No `VK_QCOM_queue_perf_hint` or `/dev/kgsl-3d0` (GPU clock floor must rely on ADPF and steady queue submission).
 - **Non-needed vendor workarounds:** Mali-specific workarounds (`DM_VK_MALI_STAGING`, `READBACK_OPT`, single-lane subgroup workarounds) are **not** required on PowerVR DXT.

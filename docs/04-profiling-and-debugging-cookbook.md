@@ -57,7 +57,7 @@ adb shell "grep -E 'uclamp\.min|prio' /proc/$PID/task/<TID>/sched"
 
 ## 3. Off-CPU + On-CPU `simpleperf` Profiling (Exposing Driver Stalls)
 
-> **Critical:** On Android 17 non-root, running `simpleperf record -t <TID>` without `--app <PACKAGE>` fails with `Permission denied` on `cpu-clock:u`. Pass `--app <PACKAGE>` (works on any `DEBUGGABLE` APK).
+> **Critical:** On Android 17 non-root, running `simpleperf record -t <TID>` without `--app <PACKAGE>` fails with `Permission denied` on `cpu-clock:u`. Pass `--app <PACKAGE>` (works on `DEBUGGABLE` APKs). On non-debuggable release-signed APKs, `simpleperf` fails with `Permission denied` (`cpu-cycles:u` / `cpu-clock:u`); use in-process `cntvct_el0` sub-timers and live runtime control hooks (`DM_CTL` / `ctl.txt`) instead, alongside `adb shell` `devfreq` reads.
 
 ```bash
 PID=$(adb shell pidof <PACKAGE:PROCESS> | tr -d '\r')

@@ -39,6 +39,13 @@ If a multi-threaded renderer/emulator registers guest worker threads into the AD
   - Encoder time: **`11.2 ms → 6.3 ms`**
   - Per-draw cost: **`7.56 µs → 4.31 µs`**
 
+### Separate Plain CPU ADPF Session for Guest Threads
+Because the `GraphicsPipeline: true` session only holds **5 threads** cleanly reserved for host Vulkan pipeline workers (`present`, `replay`, `enc`, `submit`), adding guest simulation/worker threads there either overflows the cap or dilutes per-thread attribution.
+- **Proven pattern:** Open a **second, plain `CPU` ADPF session** (`GraphicsPipeline: false`, target `16.67 ms`) dedicated to the main guest thread and active guest worker threads (e.g., `prio <= 44`), while retaining `last_gpu` fallback in `reportActualWorkDuration2` so GPU/frame pacing continuity is preserved across idle/transition frames.
+- **Verified impact on Pixel 10 Pro XL (`PowerVR DXT-48-1536`, Docked 1080p):**
+  - *Persona 5 Royal* (`~1,656–1,736` draws/frame, `7` guest threads + `0x1001 main thread`): **`23.5–24.8 fps → 27.4–29.0 fps`**; `GPU busy p50/p90` **`26.9–28.5 / 35.0–36.5 ms → 25.5–26.3 / 31.1–32.9 ms`**.
+  - *The Legend of Zelda: Breath of the Wild* (`~3,891–4,325` draws/frame, `14` guest threads + `0x1001 main thread`): **`19.3–19.5 fps → 20.6–21.3 fps`**; `GPU p95` **`100.2 ms → 88.1–89.9 ms`**, recording-start-to-GPU-end span `p90` down `12–22 ms`.
+
 ---
 
 ## 3. Why Tensor G5 PowerHAL Drops CPU Clocks to 533–883 MHz (`uclamp.min` Traps)
@@ -76,3 +83,4 @@ Even after summing all 4 host Vulkan threads (`~13–15 ms` total CPU), on a 16.
 - **Critical insight:** Because `precise_ondemand` reacts to **20 ms busy windows**:
   - Any 15–25 ms CPU or driver stall (like `KickEmptyTileRenderWithOcclusionQuery` or `DM_VK_CHUNK=0`) creates an idle bubble that collapses the GPU straight down to **396 MHz** (`51–62%` of total runtime!), causing a vicious cycle where the next frame runs 2.7× slower.
   - Conversely, once `vkQueueSubmit` stalls are eliminated and `DM_VK_CHUNK=50` feeds the GPU steadily every ~1–2 ms, `396 MHz` residency plunges to **`1.3–3.3%`** and `precise_ondemand` naturally scales to **`748–998 MHz`** on its own — hitting 30 fps at native resolution with thermal status `0` and `0.61–0.72` headroom!
+  - **Caveat on CPU-recording-bound heavy frames (e.g., BOTW):** When a frame has `~3,900` draws / `~143` passes / `~285` barriers and CPU replay recording still takes `~22–24 ms`, long CPU gaps between submissions still cause `precise_ondemand` to oscillate between OPPs (observed live in `cur_freq`: `512 / 691 / 864 / 1094 MHz`) even with `DM_VK_CHUNK=50`. Keeping per-draw CPU cost down (`descriptor writes`, `ubo_desc` shadows/cache) is necessary for sustained GPU clocks too.
