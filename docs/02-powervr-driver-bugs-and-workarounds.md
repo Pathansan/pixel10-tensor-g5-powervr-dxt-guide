@@ -192,3 +192,21 @@ Even while standing completely idle in *Breath of the Wild*, razor-sharp grid-al
 - Default **`DM_VK_UBWC=0`** on `VK_DRIVER_ID_IMAGINATION_PROPRIETARY` (`driverID == 7`), creating color images with bare `VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT` and no `VkImageFormatListCreateInfo` (`vka_tex.c`, `vka_tbuf.c`), which disables FBCDC cleanly.
 - Verified on Pixel 10 Pro XL with all PowerVR performance defaults (`CLASSIC_RP=1`, `SUBMIT_TH=1`, `CHUNK=50`, `TBDR_STORE_DC=1`, `OCCLUSION=0`) active: solid tile pops dropped from **`64 → 0`** over 166 frames at full `22 fps` (no GPU regression).
 
+---
+
+## 14. CPU/UBO Replay Bottlenecks on PowerVR + Tensor G5 (`0x7` Guest RAM Reads, `DM_VK_WRITE_MEMO`, `pvr_lean`)
+
+### Empirical Findings on Pixel 10 Pro XL (BOTW Open World, ~3,800–3,900 Draws/Frame)
+1. **Uncached `0x7` Guest RAM Read Bottleneck & Submission-Scoped `0xb` Shadow Caching (`DM_VK_UB_SUB_CACHE=1`):**
+   - Placed guest memory on PowerVR uses uncached write-combined memory type `1` (`0x7`, CPU read ~`1.29 GB/s`). Reconstructing ~`220 × 64 KiB` deferred UBO shadows (`14.4 MB/frame`) from `0x7` keeps `shad` at `~2.86 µs/draw` even when writing into `0xb` (`HOST_CACHED`) scratch buffers.
+   - Pairing a submission-scoped `0xb` shadow cache (`g_ubsub[64]`, invalidated only by non-update GPU writes or overlapping inline updates on flush) with cross-stage `draw_ub_max` (keeping paired VS/FS UBO sizes consistent so pass memoization is never broken) and `ub_hazard` unique-address deduplication delivered:
+     - `sub` shadow cache hits: **`217–221 / 220–224` shadows/frame** (**~99%** hit rate)
+     - `vka_tex_gw_overlay` scans: **`63,513 → 1,255–1,489` entries/frame** (**45× reduction**)
+     - Timed `shad` cost: **`2.86 → 0.24 µs/draw`** (**12× speedup**)
+2. **Per-Binding Descriptor Write Memoization Active With Deferred UBOs (`DM_VK_WRITE_MEMO=1`):**
+   - By keying per-binding descriptor reuse (`vka_draw.c` `g_wm`) on `g_ub_epoch` (and `g_rp_epoch`, `vka_tex_epoch`, `g_sub_n`, `vka_mem_gen`, `vka_env_gen`, frame, fence, cb) instead of requiring `UB.n == 0`, safe in-place UBOs, `c1`, samplers, and memoized sampled images still reuse descriptors even when deferred UBO shadows are active (`220/frame`).
+   - Verified A/B on Pixel 10 Pro XL in BOTW open world: **`66%` set-write reuse** across `13.5M` lookups, **`75%` fewer in-place UBO cache probes** (`18,800 → 4,754/frame`), **`86%` fewer image lookups**, cutting descriptor write time **`1.41 → 1.11 µs/draw`**.
+3. **PowerVR SPIR-V Float Helper Stripping (`DM_VK_PVR_LEAN=1`) & Async PSO Stealing (`DM_VK_PSO_STEAL=1`):**
+   - PowerVR DXT reports `shaderDenormFlushToZeroFloat32=0` and `shaderDenormPreserveFloat32=0`; Switch-exact Metal-oriented float selects/compares (`FPRoundDirected`, `FPFlushSigned`, `FlushDenormal`, `FPMinMax`) inflate ALU length and register pressure. Stripping them offline (`vk_android_pvr.py`) and at runtime (`vka_spv_pvr_lean`, auto-on for PowerVR) keeps pre-translated libraries lean without rebuilding, while `DM_VK_PSO_STEAL=1` avoids sleeping on `busy_wait` when a background pipeline job is still queued.
+
+
