@@ -9,7 +9,8 @@ Read this file first before profiling, debugging, or optimizing Vulkan/graphics 
    - **Rule:** Default occlusion queries OFF on `VK_DRIVER_ID_IMAGINATION_PROPRIETARY` (`driverID == 7`), or strictly guard them so no query spans unrelated/empty passes.
 2. **Never use monolithic 1-submit-per-frame command buffers on PowerVR / Tensor G5.**
    - Tensor G5's GPU governor (`precise_ondemand`, 20 ms polling) drops straight to `396 MHz` if the CPU spends 10+ ms recording before the first `vkQueueSubmit`.
-   - **Rule:** Use a dedicated async `vk-submit` thread + chunk submits every ~50 draws (`CHUNK_PASS=0` — split **only** between render passes, never mid-pass on a TBDR GPU).
+   - **Rule:** Use a dedicated async `vk-submit` thread + chunk submits every ~50 draws (`CHUNK_PASS=0` — no fixed-size mid-pass splits).
+   - **Exception, long passes:** if one very long pass (BOTW: ~2,150 draws) keeps the GPU idle while it is recorded, split it, but only when the GPU has finished everything handed to it (`DM_VK_CHUNK_DRY=150`). With `DM_VK_TBDR_BARRIER=1` this took BOTW's open field from `24.4` to `30.0 fps`. See [docs/05-gpu-idle-gaps-and-frame-time.md](docs/05-gpu-idle-gaps-and-frame-time.md).
 3. **Never assume `DM_VK_ADPF` / `APerformanceHint` is boosting clocks without checking `/proc/<pid>/task/<tid>/sched` (`uclamp.min`) and `/sys/class/devfreq/34f00000.gpu0/trans_stat`.**
    - Tensor G5 caps `GraphicsPipeline` ADPF sessions at **5 TIDs** (`APerformanceHint_getMaxGraphicsPipelineThreadsCount() == 5`). Always place host Vulkan threads (`present`, `replay`, `encoder`, `submit`) in slots 0–3 ahead of secondary worker threads.
    - `reportActualWorkDuration2` with `actualCpu < target` will decay `uclamp.min` to `0` or cap it at `480` even while `actualTotal > target`! Sum CPU across all pipeline threads, enforce `actualTotal >= max(actualCpu, actualGpu)`, and elevate `actualCpu` / call `APerformanceHint_notifyWorkloadIncrease` when near/over deadline.
@@ -50,6 +51,7 @@ adb shell /system/bin/simpleperf report -i /data/local/tmp/sp.data -g --sort sym
 ## 3. Do-Not-Waste-Time Anti-Patterns
 
 - **Do NOT guess "it's GPU fill-rate limited" if 720p and 1080p run at the exact same FPS.** Immediately run `simpleperf --trace-offcpu` on the thread calling `vkQueueSubmit` and check `trans_stat` for `396 MHz` residency.
+- **Do NOT optimize from GPU busy time alone.** Compare it with the span from recording start to GPU end: a large `span − busy` means the GPU is waiting for work ([05 §1](docs/05-gpu-idle-gaps-and-frame-time.md)).
 - **Do NOT assume `/sys/class/devfreq/*` is readable from inside an Android app process** — SELinux `untrusted_app` denies it; read it over `adb shell` during diagnostics.
-- **Do NOT use `DM_VK_CHUNK=0` (1 giant submit per frame)** or mid-pass chunk splitting (`DM_VK_CHUNK_PASS > 0`) on PowerVR TBDR.
-- **Do NOT emit deferred pre-fragment barriers (`DM_VK_TBDR_BARRIER`) that close an already-open render pass mid-pass** — every mid-pass split forces a full TBDR tile store + reload.
+- **Do NOT use `DM_VK_CHUNK=0` (1 giant submit per frame)** on PowerVR TBDR, and do not split passes mid-pass while the GPU is still busy: each split costs a tile store + reload. Split only when the GPU has run dry ([05](docs/05-gpu-idle-gaps-and-frame-time.md)).
+- **Do NOT emit deferred pre-fragment barriers (`DM_VK_TBDR_BARRIER`) that close an already-open render pass mid-pass** — every mid-pass split forces a full TBDR tile store + reload. Results for this switch conflict between builds (a regression on older ones, a gain on newer ones), so A/B it ([05 §7](docs/05-gpu-idle-gaps-and-frame-time.md)).

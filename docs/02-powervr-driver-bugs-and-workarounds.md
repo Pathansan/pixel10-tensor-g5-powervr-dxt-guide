@@ -48,11 +48,12 @@ Even without occlusion queries, `IMG_vkQueueSubmit` performs non-trivial driver 
 
 ### Proven Workaround
 1. **Dedicated async `vk-submit` thread** (`DM_VK_SUBMIT_TH=1` auto on PowerVR) so recording and submission overlap completely (`commit` wait drops `31 ms → <2 ms`).
-2. **Small pass-boundary chunking (`DM_VK_CHUNK=50`, `DM_VK_CHUNK_PASS=0`):** Submit completed render passes every ~50 draws (~8 submits/frame), NEVER splitting mid-pass.
+2. **Small pass-boundary chunking (`DM_VK_CHUNK=50`, `DM_VK_CHUNK_PASS=0`):** Submit completed render passes every ~50 draws (~8 submits/frame), without fixed-size mid-pass splits.
    - Measured Docked/Handheld comparison (with occlusion queries off):
      - `DM_VK_CHUNK=0` (1 submit/frame): `23.8 fps`, span `40.2/45.9 ms`
      - `DM_VK_CHUNK=150` (3 submits/frame): `27.8 fps`, span `35.3/44.3 ms`
      - `DM_VK_CHUNK=50` (8 submits/frame): **`30.0–30.1 fps`**, span `30.1/35.1 ms`
+3. **Exception for very long passes (`DM_VK_CHUNK_DRY=150`):** pass-boundary chunking cannot help when a single pass holds ~2,150 draws (BOTW). Split such a pass only when the GPU has finished all submitted work, so the store + reload replaces idle time. BOTW open field: `24.4 → 30.0 fps` together with `DM_VK_TBDR_BARRIER=1`. See [05](05-gpu-idle-gaps-and-frame-time.md).
 
 ---
 
@@ -79,7 +80,7 @@ As a TBDR GPU, every `VK_ATTACHMENT_LOAD_OP_LOAD` reads the entire render target
    - **Gotcha with translated shaders (when NDC coverage IS proven):** Emulators that append a `SpecId`-guarded alpha-test epilogue (`OpDecorate %id SpecId 1` → `OpKill`) look like they contain `OpKill`; inspect SPIR-V so shaders whose only `OpKill` is the `SpecId`-guarded epilogue qualify when alpha-test is disabled (`NVN_ALPHA_FUNC_ALWAYS` / `0`).
 2. **Lookahead `STORE_OP_DONT_CARE` (`DM_VK_TBDR_STORE_DC=1`):** Scan ahead in the command stream for attachments that are overwritten/cleared before being sampled, and downgrade their `storeOp` to `VK_ATTACHMENT_STORE_OP_DONT_CARE`.
 3. **Attachment-less `1×1` render passes for `rasterizerDiscardEnable`:** When a pass opens with `rasterizerDiscardEnable = VK_TRUE` and no pending clears (`!PC.n`) — e.g. Transform Feedback vertex skinning — bind **0 color attachments and 0 depth attachments** (`renderArea = 1×1`), rather than binding dummy 6-MRT `RGBA16F` color attachments with `DONT_CARE`. PowerVR skips tile-buffer allocation and 3D render kicks completely.
-4. **Caution with `DM_VK_TBDR_BARRIER` (deferred pre-fragment barriers):** Tightening pass-end barriers from `ALL_COMMANDS_BIT` to fragment/transfer stages can allow TA↔3D overlap, **but** if a deferred flush triggers mid-pass when a later draw in the same pass samples a texture from the vertex stage, it forces an extra `vka_rp_end()` mid-pass split (+2 full TBDR store/reload splits/frame). Only flush pre-fragment barriers outside open passes, or keep `ALL_COMMANDS_BIT` if mid-pass splits occur.
+4. **Caution with `DM_VK_TBDR_BARRIER` (deferred pre-fragment barriers):** Tightening pass-end barriers from `ALL_COMMANDS_BIT` to fragment/transfer stages can allow TA↔3D overlap, **but** if a deferred flush triggers mid-pass when a later draw in the same pass samples a texture from the vertex stage, it forces an extra `vka_rp_end()` mid-pass split (+2 full TBDR store/reload splits/frame). Only flush pre-fragment barriers outside open passes, or keep `ALL_COMMANDS_BIT` if mid-pass splits occur. A later build gained from this switch; see [05](05-gpu-idle-gaps-and-frame-time.md).
 
 ---
 
@@ -216,7 +217,8 @@ Even while standing completely idle in *Breath of the Wild*, razor-sharp grid-al
 ### Empirical Findings on Pixel 10 Pro XL (BOTW Open World, ~3,900–4,100 Draws/Frame)
 1. **Why `DM_VK_TBDR_BARRIER=1` Regresses on PowerVR (`20.6–21.3 → 17.2–20.5 fps`):**
    - Deferring pre-fragment synchronization from `vka_rp_end` until a draw whose `VS`/`TCS`/`TES`/`GS`/`MS` has `reads_tex_or_mem` (or indirect args) causes mid-pass splits whenever such a draw arrives after an open pass has already started (`+14` render passes/frame observed via `DM_VK_TBDR_LOG=1`, `end(br)` up to `608 / 60 frames`).
-   - On PowerVR TBDR (`DM_VK_CLASSIC_RP=1`), each split forces extra tile store + reload (`GPU busy p50/p90: 36.9–39.2 / 67.6–73.0 ms → 37.7–50.8 / 66.1–93.4 ms`). Keep **`DM_VK_TBDR_BARRIER=0`**.
+   - On PowerVR TBDR (`DM_VK_CLASSIC_RP=1`), each split forces extra tile store + reload (`GPU busy p50/p90: 36.9–39.2 / 67.6–73.0 ms → 37.7–50.8 / 66.1–93.4 ms`). On these builds, **`DM_VK_TBDR_BARRIER=0`** was the better setting.
+   - **Update (later build, live A/B):** the same switch was a gain in BOTW's open field, small alone (`23.4 → 24.3–24.4 fps`) and larger combined with long-pass splitting (`27.8 → 29.9 fps`). Why the builds differ is not established, so A/B it. See [05](05-gpu-idle-gaps-and-frame-time.md).
 2. **`DM_VK_CHUNK` Adaptive `50 → 200` vs Larger Batches (`400`):**
    - With recording down to `~17–18 ms/frame`, testing `DM_VK_CHUNK=400` (`~12` parts/frame) regressed BOTW to **`18.1–20.0 fps`** (`GPU busy p50 39.5–42.2 ms`, `recording start to GPU end p50 46.4–50.2 ms`) vs **`20.6–21.3 fps`** (`GPU busy p50 36.9–39.2 ms`, `44.5–45.2 ms`) at adaptive `50 → 200`. Early first-part submission keeps PowerVR fed and avoids idle governor drop-downs.
 3. **Constant-Row + Dynamic UBO `vec4` Coalescing (`DM_VK_PVR_VEC4=1`):**
